@@ -174,20 +174,25 @@ $page_render = '';
     </tr>
 </script>
 
-<!-- JS init: build once → populate → poll on interval -->
-<script type="text/javascript" src="/plugins/gpustat/scripts/gpustat.js"></script>
+<!-- Use one sample per refresh, including the initial layout. -->
+<script type="text/javascript" src="/plugins/gpustat/scripts/gpustat.js?v=<?=filemtime($_SERVER['DOCUMENT_ROOT'] . '/plugins/gpustat/scripts/gpustat.js')?>"></script>
 <script type="text/javascript">
     $(document).ready(function() {
+        const autoRefresh = <?=intval($gpustat_cfg['UIREFRESH']);?>;
+        let pending = false;
+        let loaded = false;
         function refresh() {
-            $(gpustat_status(<?=json_encode($multigpus);?>));
+            if (document.hidden || !/^\/Dashboard\/?$/i.test(location.pathname)) return;
+            if (pending || (loaded && !autoRefresh)) return;
+            pending = true;
+            gpustat_status(<?=json_encode($multigpus);?>)
+                .done(() => { loaded = true; })
+                .always(() => { pending = false; });
         }
-
-        $(gpustat_dash_build(<?=json_encode($multigpus);?>)).promise().done(function() {
-            $(gpustat_status(<?=json_encode($multigpus);?>));
-
-            if (<?=$gpustat_cfg['UIREFRESH'];?>) {
-                setInterval(refresh, <?=max(500, (int)(max(abs($display['refresh']), $gpustat_cfg['UIREFRESHINT']) * 1000));?>);
-            }
-        });
+        document.addEventListener('visibilitychange', refresh);
+        if (autoRefresh) {
+            setInterval(refresh, <?=max(500, (int)(max(abs($display['refresh']), $gpustat_cfg['UIREFRESHINT']) * 1000));?>);
+        }
+        refresh();
     });
 </script>

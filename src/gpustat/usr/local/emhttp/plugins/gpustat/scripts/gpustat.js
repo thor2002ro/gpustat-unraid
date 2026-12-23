@@ -3,7 +3,7 @@
  * Communicates with gpustatus.php via AJAX.
  *
  * Flow: gpustatus.page loads config → passes _args to JS →
- *       gpustat_dash_build() builds UI once → gpustat_status() polls for updates.
+ *       gpustat_status() polls once per refresh and rebuilds changed tiles.
  *
  * Response '_debug' flag (from UIDEBUG config) gates console.log output.
  */
@@ -54,7 +54,7 @@ const ADDITIONAL_KEYS = ["encutil", "decutil", "encdec", "compute"];
 
 // ─── Polling update — refreshes existing DOM elements with live data ─────────
 const gpustat_status = (_args) => {
-    $.getJSON('/plugins/gpustat/gpustatus.php?gpus=' + JSON.stringify(_args), (data2) => {
+    return $.getJSON('/plugins/gpustat/gpustatus.php?gpus=' + JSON.stringify(_args), (data2) => {
         if (!data2) return;
         const _dbg = data2._debug || 0;
         if (_dbg) console.log('[gpustat_status] Input args:', JSON.stringify(_args, null, 2));
@@ -63,6 +63,15 @@ const gpustat_status = (_args) => {
         $.each(data2, (key2, data) => {
             if (key2 === '_debug') return;
             const panel = data["panel"]; // 1-based panel number for DOM targeting
+
+            const tile = $(`#tblGPUDash${panel}`);
+            const mode = data.vfio ? 'vfio' : data.util === 'Sleeping' ? 'sleeping' : 'active';
+            if (!data.error && tile.data('gpu-mode') !== mode) {
+                tile.children('.gpustat-row').remove();
+                tile.find(`.gpu${panel}-pciegen, .gpu${panel}-pciewidth, .gpu${panel}-vfio-info`).empty();
+                if (!data.vfio) gpustat_build_rows(tile, data);
+                tile.data('gpu-mode', mode);
+            }
 
             // 0. VFIO passthrough — show VM info and skip metric updates
             if (data["vfio"]) {
@@ -129,6 +138,7 @@ const gpustat_status = (_args) => {
 
             // 2. Update metric values, progress bars, and tooltips
             $.each(data, (key, value) => {
+                if (key === "name" && data.vendor === "AMD") value = String(value).replace(/^AMD +/i, "");
                 const { val, max, extra } = parseGpuValue(key, value, data);
                 const unit = data[`${key}unit`] || "";
                 const $el = $(`.gpu${panel}-${key}`);
@@ -230,103 +240,91 @@ const gpustat_status = (_args) => {
     });
 };
 
-// ─── Initial build — creates dashboard rows from HTML templates (once) ───────
-const gpustat_dash_build = (_args) => {
-    const target = "tblGPUDash";
-    $.getJSON('/plugins/gpustat/gpustatus.php?gpus=' + JSON.stringify(_args), (data2) => {
-        if (!data2) return;
-        const _dbg = data2._debug || 0;
-        if (_dbg) console.log('[gpustat_dash_build] Input args:', JSON.stringify(_args, null, 2));
-        if (_dbg) console.log('[gpustat_dash_build] Output data:', JSON.stringify(data2, null, 2));
+// Build rows from the same sample used for the header and progress bars.
+const gpustat_build_rows = (tile, data) => {
+    const panel = data["panel"];
+    const stats = data["stats"] || {}; // Display toggles (DISPCLOCKS, DISPFAN, etc.)
+    const fragment = document.createDocumentFragment();
 
-        $.each(data2, (key2, data) => {
-            if (key2 === '_debug') return;
-            const panel = data["panel"];
-            const stats = data["stats"]; // Display toggles (DISPCLOCKS, DISPFAN, etc.)
-            const fragment = document.createDocumentFragment();
+    // Classify keys: bar-capable vs text-only
+    const gpuData = new Set();
+    const gpuDataNoBars = new Set();
 
-            // Classify keys: bar-capable vs text-only
-            const gpuData = new Set();
-            const gpuDataNoBars = new Set();
+    $.each(data, (key, value) => {
+        const isExcluded = EXCLUDED_KEYS.some(item => key.includes(item));
+        const isAdditional = ADDITIONAL_KEYS.includes(key);
+        const isValid = value !== null && !value.toString().includes("N/A");
 
-            $.each(data, (key, value) => {
-                const isExcluded = EXCLUDED_KEYS.some(item => key.includes(item));
-                const isAdditional = ADDITIONAL_KEYS.includes(key);
-                const isValid = value !== null && !value.toString().includes("N/A");
-
-                if (isValid && (!isExcluded || isAdditional)) {
-                    gpuData.add(key);
-                    // No max value and not a percentage → text-only (no bar)
-                    if (data[`${key}max`] == null && !value.toString().includes('%')) {
-                        gpuDataNoBars.add(key);
-                    }
-                }
-            });
-
-            const validKeys = Array.from(gpuData);
-            const noBarKeys = Array.from(gpuDataNoBars);
-
-            // Disabled = not valid + explicitly turned off in stats config
-            const disabledKeys = [
-                ...KEY_ORDER.filter(item => !validKeys.includes(item)),
-                ...Object.keys(stats).filter(k => stats[k] == 0).map(k => k.replace(/^DISP/, '').toLowerCase())
-            ];
-
-            // Final render list: KEY_ORDER + extras, minus disabled/no-bar
-            const missingKeys = validKeys.filter(item => !KEY_ORDER.includes(item));
-            const renderList = KEY_ORDER.concat(missingKeys)
-                .filter(item => !disabledKeys.includes(item))
-                .filter(item => !noBarKeys.includes(item));
-
-            // Bar rows (paired, 2 per row)
-            const tmplBars = $('#message-template-bars').html();
-            for (let i = 0; i < renderList.length; i += 2) {
-                const [k1, k2] = [renderList[i], renderList[i + 1]];
-                let html = tmplBars
-                    .replaceAll("{{gpuNR}}", panel)
-                    .replaceAll("{{label1}}", KEY_MAP[k1] || k1)
-                    .replaceAll("{{stat1}}", k1);
-
-                if (k2) {
-                    html = html.replaceAll("{{label2}}", KEY_MAP[k2] || k2).replaceAll("{{stat2}}", k2);
-                } else {
-                    html = html.replaceAll("{{label2}}", "").replaceAll("{{stat2}}", "");
-                }
-
-                const $clone = $(html).removeAttr('id');
-                if (k2) $clone.find(".hidden").removeClass("hidden");
-                fragment.appendChild($clone[0]);
+        if (isValid && (!isExcluded || isAdditional)) {
+            gpuData.add(key);
+            // No max value and not a percentage → text-only (no bar)
+            if (data[`${key}max`] == null && !value.toString().includes('%')) {
+                gpuDataNoBars.add(key);
             }
-
-            // Text-only rows (triplets, 3 per row)
-            const tmplSimple = $('#message-template-simple').html();
-            for (let i = 0; i < noBarKeys.length; i += 3) {
-                const keys = noBarKeys.slice(i, i + 3);
-                let html = tmplSimple.replaceAll("{{gpuNR}}", panel);
-
-                keys.forEach((k, idx) => {
-                    html = html.replaceAll(`{{label${idx + 1}}}`, KEY_MAP[k] || k)
-                        .replaceAll(`{{stat${idx + 1}}}`, k);
-                });
-
-                const $clone = $(html).removeAttr('id');
-                if (keys[1]) $clone.find(".hidden").eq(0).removeClass("hidden");
-                if (keys[2]) $clone.find(".hidden").eq(0).removeClass("hidden");
-                fragment.appendChild($clone[0]);
-            }
-
-            // Active apps row
-            const tmplActiveApps = $('#message-template-active-apps').html();
-            if (tmplActiveApps) {
-                const $clone = $(tmplActiveApps.replaceAll("{{gpuNR}}", panel)).removeAttr('id');
-                fragment.appendChild($clone[0]);
-            }
-
-            $(`#${target}${panel}`).append(fragment);
-        });
-    }).fail((jqXHR, status, err) => {
-        console.error('[gpustat_dash_build] AJAX error:', status, err);
+        }
     });
+
+    const validKeys = Array.from(gpuData);
+    const noBarKeys = Array.from(gpuDataNoBars);
+
+    // Disabled = not valid + explicitly turned off in stats config
+    const disabledKeys = [
+        ...KEY_ORDER.filter(item => !validKeys.includes(item)),
+        ...Object.keys(stats).filter(k => stats[k] == 0).map(k => k.replace(/^DISP/, '').toLowerCase())
+    ];
+
+    // Final render list: KEY_ORDER + extras, minus disabled/no-bar
+    const missingKeys = validKeys.filter(item => !KEY_ORDER.includes(item));
+    const renderList = KEY_ORDER.concat(missingKeys)
+        .filter(item => !disabledKeys.includes(item))
+        .filter(item => !noBarKeys.includes(item));
+
+    // Bar rows (paired, 2 per row)
+    const tmplBars = $('#message-template-bars').html();
+    for (let i = 0; i < renderList.length; i += 2) {
+        const [k1, k2] = [renderList[i], renderList[i + 1]];
+        let html = tmplBars
+            .replaceAll("{{gpuNR}}", panel)
+            .replaceAll("{{label1}}", KEY_MAP[k1] || k1)
+            .replaceAll("{{stat1}}", k1);
+
+        if (k2) {
+            html = html.replaceAll("{{label2}}", KEY_MAP[k2] || k2).replaceAll("{{stat2}}", k2);
+        } else {
+            html = html.replaceAll("{{label2}}", "").replaceAll("{{stat2}}", "");
+        }
+
+        const $clone = $(html).removeAttr('id');
+        if (k2) $clone.find(".hidden").removeClass("hidden");
+        fragment.appendChild($clone[0]);
+    }
+
+    // Text-only rows (triplets, 3 per row)
+    const tmplSimple = $('#message-template-simple').html();
+    for (let i = 0; i < noBarKeys.length; i += 3) {
+        const keys = noBarKeys.slice(i, i + 3);
+        let html = tmplSimple.replaceAll("{{gpuNR}}", panel);
+
+        keys.forEach((k, idx) => {
+            html = html.replaceAll(`{{label${idx + 1}}}`, KEY_MAP[k] || k)
+                .replaceAll(`{{stat${idx + 1}}}`, k);
+        });
+
+        const $clone = $(html).removeAttr('id');
+        if (keys[1]) $clone.find(".hidden").eq(0).removeClass("hidden");
+        if (keys[2]) $clone.find(".hidden").eq(0).removeClass("hidden");
+        fragment.appendChild($clone[0]);
+    }
+
+    // Active apps row
+    const tmplActiveApps = $('#message-template-active-apps').html();
+    if (tmplActiveApps) {
+        const $clone = $(tmplActiveApps.replaceAll("{{gpuNR}}", panel)).removeAttr('id');
+        fragment.appendChild($clone[0]);
+    }
+
+    $(fragment.children).addClass('gpustat-row');
+    tile.append(fragment);
 };
 
 /* ─── Helpers ─────────────────────────────────────────────────────────────── */
@@ -344,7 +342,7 @@ function parseGpuValue(key, value, data) {
 
     if (key === "clock" && !isNaN(data["voltage"])) {
         extra = ` @ ${parseFloat(data["voltage"])}${data["voltageunit"]}`;
-    } else if (key === "memused" && data["vendor"].toLowerCase() === 'amd') {
+    } else if (key === "memused" && data.gttusedmax != null && data["vendor"].toLowerCase() === 'amd') {
         extra = `\nGTT - ${parseFloat(data["gttusedutil"])}% - ${parseFloat(data["gttused"])} / ${parseInt(data["gttusedmax"])}${data["gttusedunit"]}`;
     }
 

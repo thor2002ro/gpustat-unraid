@@ -98,11 +98,93 @@ class AMD extends Main
         return $result;
     }
 
+    // Only this nvtop child sees the filtered DRM nodes. Other callers keep
+    // their normal device list, including GPUs from other vendors.
+    private function deviceSnapshot(string $base): string
+    {
+        $script = <<<'SH'
+set -eu
+test -d "$1/drm"
+for node in /dev/dri/card[0-9]* /dev/dri/renderD[0-9]*; do
+    [ -c "$node" ] || continue
+    [ -e "$1/drm/${node##*/}" ] || mount --bind /dev/null "$node"
+done
+# Bail out if the requested GPU suspended during setup.
+case "$(cat "$1/power/runtime_status")" in
+    active|unsupported) exec "$2" "$3" ;;
+    *) exit 1 ;;
+esac
+SH;
+        $args = [$script, 'gpustat', $base, self::NVTOP_UTILITY, self::NVTOP_PARAM];
+        return (string)shell_exec('unshare -m --propagation private sh -c '
+            . implode(' ', array_map('escapeshellarg', $args)));
+    }
+
+    // Reading link attributes on the card can resume its parent bridges.
+    // Use the host end of this exact link only when it is a root port.
+    private function sleepingLink(string $id): array
+    {
+        $port = dirname($this->slotLinkDevice($id));
+        if (is_file(dirname($port) . '/vendor') ||
+            strpos((string)@file_get_contents("$port/class"), '0x0604') !== 0) {
+            return [];
+        }
+
+        $link = [];
+        foreach (['current' => '', 'max' => 'max'] as $kind => $suffix) {
+            $gen = $this->parsePCIEgen((string)@file_get_contents("$port/{$kind}_link_speed"));
+            $width = (int)@file_get_contents("$port/{$kind}_link_width");
+            if ($gen > 0 && $width > 0 && $width <= 32) {
+                $link['pciegen' . $suffix] = $gen;
+                $link['pciewidth' . $suffix] = 'x' . $width;
+            }
+        }
+        return $link;
+    }
+
+    private function sleepingStats(array $gpu, string $base, string $driver): string
+    {
+        $name = $gpu['model'] ?? basename($base);
+        $device = hexdec(trim((string)@file_get_contents("$base/device")));
+        $revision = hexdec(trim((string)@file_get_contents("$base/revision")));
+        foreach (@file('/usr/share/libdrm/amdgpu.ids') ?: [] as $line) {
+            $parts = array_map('trim', explode(',', $line, 3));
+            if (count($parts) === 3 && ctype_xdigit($parts[0]) && ctype_xdigit($parts[1])
+                && hexdec($parts[0]) === $device && hexdec($parts[1]) === $revision) {
+                $name = $parts[2];
+                break;
+            }
+        }
+        $used = (int)@file_get_contents("$base/mem_info_vram_used");
+        $total = (int)@file_get_contents("$base/mem_info_vram_total");
+        return json_encode([
+            'name' => htmlspecialchars($name, ENT_QUOTES), 'vendor' => 'AMD',
+            'driver' => $driver, 'vfio' => false, 'passedthrough' => 'Normal',
+            'util' => 'Sleeping', 'temp' => 'N/A', 'sessions' => 'N/A',
+            'memused' => round($used / 1048576, 1), 'memusedunit' => 'MiB',
+            'memusedmax' => round($total / 1048576, 1),
+            'memusedutil' => $total ? round($used * 100 / $total, 1) . '%' : 'N/A',
+        ] + $this->sleepingLink(basename($base)));
+    }
+
     // Get live stats: radeontop or nvtop → sensors → lspci PCIe data.
     // Supports VFIO passthrough detection.
     public function getStatistics(array $gpu): string
     {
-        $fullPciId = '0000:' . ($gpu['guid'] ?? $gpu['id'] ?? '');
+        $id = $gpu['id'] ?? '';
+        if ($id === 'FAKE_amd') {
+            $fullPciId = $id;
+        } else {
+            if (!preg_match('/^(?:[0-9a-f]{4}:)?[0-9a-f]{2}:[0-9a-f]{2}[.][0-7]$/iD', $id)) return '{}';
+            $matches = glob('/sys/bus/pci/devices/' . (strlen($id) === 7 ? '????:' : '') . strtolower($id));
+            if (!$matches || count($matches) !== 1) return '{}';
+            $fullPciId = basename($matches[0]);
+            $gpu['guid'] = substr($fullPciId, 5, 2);
+            if (strtolower($this->settings['AMDUTILITY'] ?? 'radeontop') === 'nvtop') {
+                $slot = basename($this->slotLinkDevice($fullPciId));
+                $gpu['bridge_chip'] = $slot === $fullPciId ? null : substr($slot, 5, 2);
+            }
+        }
         $driver = strtoupper($this->getKernelDriver($fullPciId));
 
         // VFIO passthrough — GPU is in a VM
@@ -124,7 +206,14 @@ class AMD extends Main
                 $this->stdout = (string)file_get_contents(__DIR__ . '/../sample/amd-nvtop-stdout.txt');
             }
             elseif ($this->cmdexists) {
-                $this->runCommand(self::NVTOP_UTILITY, self::NVTOP_PARAM, false);
+                // Limit this snapshot to the requested GPU. Opening any other
+                // AMD render node would wake it even before the first ioctl.
+                $base = "/sys/bus/pci/devices/$fullPciId";
+                $status = trim((string)@file_get_contents("$base/power/runtime_status"));
+                if (in_array($status, ['suspended', 'suspending', 'resuming'], true)) {
+                    return $this->sleepingStats($gpu, $base, $driver);
+                }
+                $this->stdout = $this->deviceSnapshot($base);
             }
 
             if (!empty($this->stdout)) {
@@ -193,6 +282,7 @@ class AMD extends Main
 
                 if (isset($chipData['fan1']['fan1_input'])) {
                     $sensors['fan'] = $this->roundFloat($chipData['fan1']['fan1_input']);
+                    $sensors['fanunit'] = 'RPM';
                     if (isset($chipData['fan1']['fan1_max'])) {
                         $sensors['fanmax'] = $this->roundFloat($chipData['fan1']['fan1_max']);
                     }
@@ -372,7 +462,7 @@ class AMD extends Main
             'memused' => $this->roundFloat($memUsed, 1),
             'memusedmax' => $this->roundFloat($memTotal, 1),
             'memusedunit' => 'MiB',
-            'memusedutil' => $gpuData['mem_util'] ?? 'N/A',
+            "memusedutil" => $memTotal > 0 ? round($memUsed * 100 / $memTotal, 2) . "%" : "N/A",
             'pciegen' => (int)($gpuData['pcie_link_gen'] ?? 0),
             'pciegenmax' => (int)($gpuData['max_pcie_gen'] ?? 0),
             'pciewidth' => 'x' . (int)($gpuData['pcie_link_width'] ?? 0),

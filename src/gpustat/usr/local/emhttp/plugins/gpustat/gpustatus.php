@@ -27,7 +27,12 @@ function fetchGPUStatistics($array)
     if (!is_array($array))
         return $data;
     foreach ($array as $gpu) {
-        refreshHardwareData($gpu);
+        // Global lspci inventory can resume sleeping bridges on every poll.
+        // AMD nvtop resolves the selected device and its slot directly in sysfs.
+        if (strtolower($gpu['vendor']) !== 'amd' ||
+            strtolower($gpustat_cfg['AMDUTILITY'] ?? 'radeontop') !== 'nvtop') {
+            refreshHardwareData($gpu);
+        }
         $gpustat_cfg["VENDOR"] = $gpu['vendor'];
         $gpustat_cfg["GPUID"] = $gpu['id'];
 
