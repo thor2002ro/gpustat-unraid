@@ -4,6 +4,8 @@
 <!ENTITY author    "b3rs3rk">
 <!ENTITY mod       "thor2002ro">
 <!ENTITY date      "2026.02.28">
+<!ENTITY toolsDate "2026.02.28">
+<!ENTITY toolsVersion "&toolsDate;-x86_64-thor">
 <!ENTITY version   "&date;-x86_64-thor">
 <!ENTITY launch    "Settings/GPUStatSettings">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/thor2002ro/&name;-unraid/master">
@@ -26,18 +28,18 @@
 >
 
 <!-- try to install utils -->
-<FILE Name="&plgPATH;/igt-gpu-tools-&version;.tgz" Min="6.10" Run="upgradepkg --install-new">
-    <URL>&pkgURL;/igt-gpu-tools-&version;.tgz</URL>
+<FILE Name="&plgPATH;/igt-gpu-tools-&toolsVersion;.tgz" Min="6.10" Run="upgradepkg --install-new">
+    <URL>&pkgURL;/igt-gpu-tools-&toolsVersion;.tgz</URL>
 </FILE>
 
 <!-- try to install utils -->
-<FILE Name="&plgPATH;/radeontop-&version;.tgz" Min="6.10" Run="upgradepkg --install-new">
-    <URL>&pkgURL;/radeontop-&version;.tgz</URL>
+<FILE Name="&plgPATH;/radeontop-&toolsVersion;.tgz" Min="6.10" Run="upgradepkg --install-new">
+    <URL>&pkgURL;/radeontop-&toolsVersion;.tgz</URL>
 </FILE>
 
 <!-- try to install utils -->
-<FILE Name="&plgPATH;/nvtop-&version;.tgz" Min="6.10" Run="upgradepkg --install-new">
-    <URL>&pkgURL;/nvtop-&version;.tgz</URL>
+<FILE Name="&plgPATH;/nvtop-&toolsVersion;.tgz" Min="6.10" Run="upgradepkg --install-new">
+    <URL>&pkgURL;/nvtop-&toolsVersion;.tgz</URL>
 </FILE>
 
  <!-- The 'pre-install' script. -->

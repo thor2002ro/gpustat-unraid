@@ -7,14 +7,29 @@ ARCHIVE="$START/pkg"
 PLG_FILE="$PLUGIN.plg"
 DATE=$(date +"%Y.%m.%d")
 ARCH="x86_64"
-VERSION="$DATE-$ARCH-thor"
+RELEASE="$DATE"
+if [[ -n ${PLUGIN_REVISION:-} ]]; then
+    [[ $PLUGIN_REVISION =~ ^[1-9][0-9]*$ ]] || exit 2
+    RELEASE="$DATE.$PLUGIN_REVISION"
+fi
+VERSION="$RELEASE-$ARCH-thor"
 PACKAGE="$ARCHIVE/$PLUGIN-$VERSION.txz"
-MD5="$ARCHIVE/$PLUGIN-$VERSION.md5"
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --plugin-only ) ]]; then
+    echo "Usage: $0 [--plugin-only]" >&2
+    exit 2
+fi
 
-sed -i -e "s#\(ENTITY\s*date[^\"]*\).*#\1\"${DATE}\">#" "$PLG_FILE"
+sed -i -e "s#\(ENTITY\s*date[^\"]*\).*#\1\"${RELEASE}\">#" "$PLG_FILE"
 
-cd "$START/src/$PLUGIN"
-"./../../gpu_tools/makepkg" -l y -c y "$PACKAGE"
+cd "$START/src/$PLUGIN" || exit 1
+"./../../gpu_tools/makepkg" -l y -c y "$PACKAGE" || exit 1
+
+# Plugin revisions can reuse the last complete set of utility archives.
+if [[ $1 == --plugin-only ]]; then
+    cd "$ARCHIVE" || exit 1
+    md5sum "${PACKAGE##*/}" > "$PACKAGE.md5"
+    exit $?
+fi
 
 cd "$START/gpu_tools"
 ./make_intel-gpu-tools.sh
@@ -22,8 +37,13 @@ cd "$START/gpu_tools"
 ./make_nvtop_pkg.sh
 
 docker rmi ubuntu:latest >/dev/null 2>&1 || true
-mv -f PKGS/*.tgz "$ARCHIVE/"
+mv -f PKGS/*.tgz "$ARCHIVE/" || exit 1
 cd "$START"
+
+for tool in igt-gpu-tools radeontop nvtop; do
+    [[ -s "$ARCHIVE/$tool-$DATE-$ARCH-thor.tgz" ]] || exit 1
+done
+sed -i "s/^<!ENTITY toolsDate .*/<!ENTITY toolsDate \"$DATE\">/" "$PLG_FILE"
 
 function md5_dir {
     local target_dir="$1"
