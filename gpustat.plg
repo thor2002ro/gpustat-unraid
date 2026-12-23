@@ -3,7 +3,7 @@
 <!ENTITY name      "gpustat">
 <!ENTITY author    "b3rs3rk">
 <!ENTITY mod       "thor2002ro">
-<!ENTITY date      "2026.02.28">
+<!ENTITY date      "2026.12.23.3">
 <!ENTITY toolsDate "2026.02.28">
 <!ENTITY toolsVersion "&toolsDate;-x86_64-thor">
 <!ENTITY version   "&date;-x86_64-thor">
